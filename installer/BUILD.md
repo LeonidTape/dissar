@@ -18,7 +18,7 @@
     #define DISSAR_VERSION_MINOR 0
     #define DISSAR_VERSION_PATCH 0
     #define DISSAR_VERSION_BUILD 0
-    #define DISSAR_VERSION_STRING "1.0.0.0"
+    #define DISSAR_VERSION_STRING "1.0.2.0"
 
 Апдейтер читает версию из ресурсов `Dissar.exe` и сравнивает её с тегом релиза
 на GitHub. Тег должен совпадать по числам: `v1.0.0` для версии `1.0.0.0`.
@@ -40,7 +40,7 @@
 
     "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\Dissar.iss
 
-Результат: `installer\output\DissarSetup-1.0.0.exe`.
+Результат: `installer\output\DissarSetup-1.0.2.exe`.
 
 Установщик ставит программу в `%LOCALAPPDATA%\Programs\Dissar` без прав администратора.
 Это важно: апдейтер заменяет `Dissar.exe` на месте, и в `Program Files` для этого
@@ -57,9 +57,9 @@
 
        (Get-FileHash build\Release\Dissar.exe -Algorithm SHA256).Hash.ToLower() + "  Dissar.exe" | Out-File -Encoding ascii build\Release\Dissar.exe.sha256
 
-3. На GitHub создайте Release с тегом `v1.0.1` (соответствует версии `1.0.1.0`)
+3. На GitHub создайте Release с тегом `v1.0.2` (соответствует версии `1.0.2.0`)
    и загрузите `build\Release\Dissar.exe`, `build\Release\Dissar.exe.sha256` и
-   при желании `installer\output\DissarSetup-1.0.1.exe`.
+   при желании `installer\output\DissarSetup-1.0.2.exe`.
 
 Пользователи, у которых установлена более старая версия, получат предложение
 обновиться при следующем запуске ярлыка.

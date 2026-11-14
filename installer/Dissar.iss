@@ -1,5 +1,5 @@
 #define MyAppName "Dissar"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.2"
 #define BuildDir "..\build\Release"
 
 [Setup]
