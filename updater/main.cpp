@@ -36,7 +36,7 @@
 
 namespace {
 
-constexpr wchar_t kRepo[] = L"OWNER/Dissar";
+constexpr wchar_t kRepo[] = L"LeonidTape/dissar";
 constexpr wchar_t kAppExe[] = L"Dissar.exe";
 constexpr wchar_t kTitle[] = L"Dissar";
 constexpr wchar_t kWndClass[] = L"DissarUpdaterSplash";
