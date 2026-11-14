@@ -1,0 +1,8 @@
+#include <windows.h>
+#include "resources.h"
+
+IDR_FONT_REGULAR RCDATA "../fonts/Crumbline-Regular.ttf"
+IDR_FONT_BOLD    RCDATA "../fonts/Crumbline-Bold.ttf"
+IDR_SPLASH       RCDATA "../assets/splash.png"
+IDI_APP          ICON   "../assets/Dissar.ico"
+IDR_MANIFEST     RT_MANIFEST "../app.manifest"
