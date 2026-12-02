@@ -71,27 +71,35 @@ std::wstring download_for_analysis(const std::string& url_utf8,
     uc.lpszHostName = host; uc.dwHostNameLength = 255;
     uc.lpszUrlPath = path; uc.dwUrlPathLength = 2047;
     uc.lpszExtraInfo = extra; uc.dwExtraInfoLength = 2047;
-    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc) || uc.nScheme != INTERNET_SCHEME_HTTPS || !uc.dwHostNameLength)
-        throw std::runtime_error("Разрешены только прямые HTTPS-ссылки");
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc) ||
+        (uc.nScheme != INTERNET_SCHEME_HTTPS && uc.nScheme != INTERNET_SCHEME_HTTP) ||
+        !uc.dwHostNameLength)
+        throw std::runtime_error("Разрешены только ссылки HTTP и HTTPS");
+
+    const bool https = uc.nScheme == INTERNET_SCHEME_HTTPS;
+    const INTERNET_PORT port = uc.nPort ? uc.nPort
+                                        : (https ? INTERNET_DEFAULT_HTTPS_PORT
+                                                 : INTERNET_DEFAULT_HTTP_PORT);
 
     if (progress) progress(2, L"Подключение к источнику");
     InternetHandle session, connect, request;
-    session.h = WinHttpOpen(L"Dissar/1.0 safe-download", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    session.h = WinHttpOpen(L"Dissar/1.0 download", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                             WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session.h) throw std::runtime_error("Не удалось открыть HTTPS-сеанс");
+    if (!session.h) throw std::runtime_error("Не удалось открыть HTTP-сеанс");
     WinHttpSetTimeouts(session.h, 15000, 15000, 30000, 30000);
-    connect.h = WinHttpConnect(session.h, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
+    connect.h = WinHttpConnect(session.h, host, port, 0);
     if (!connect.h) throw std::runtime_error("Не удалось подключиться к источнику");
     std::wstring object = uc.dwUrlPathLength ? std::wstring(path, uc.dwUrlPathLength) : L"/";
     object.append(extra, uc.dwExtraInfoLength);
     request.h = WinHttpOpenRequest(connect.h, L"GET", object.c_str(), nullptr,
-                                   WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-    if (!request.h) throw std::runtime_error("Не удалось создать HTTPS-запрос");
-    DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+                                   WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                   https ? WINHTTP_FLAG_SECURE : 0);
+    if (!request.h) throw std::runtime_error("Не удалось создать HTTP-запрос");
+    DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
     WinHttpSetOption(request.h, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects));
     if (!WinHttpSendRequest(request.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(request.h, nullptr))
-        throw std::runtime_error("HTTPS-загрузка не удалась");
+        throw std::runtime_error("HTTP-загрузка не удалась");
     DWORD status = 0, size = sizeof(status);
     if (!WinHttpQueryHeaders(request.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                              WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX) || status != 200)
@@ -103,7 +111,7 @@ std::wstring download_for_analysis(const std::string& url_utf8,
     size_t total = 0;
     while (true) {
         DWORD got = 0;
-        if (!WinHttpReadData(request.h, buf.data(), (DWORD)buf.size(), &got)) throw std::runtime_error("Ошибка чтения HTTPS-ответа");
+        if (!WinHttpReadData(request.h, buf.data(), (DWORD)buf.size(), &got)) throw std::runtime_error("Ошибка чтения HTTP-ответа");
         if (!got) break;
         if (got > kMaxDownload - total) throw std::runtime_error("Размер загрузки превышает 64 МиБ");
         file.write(buf.data(), got);

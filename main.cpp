@@ -6,6 +6,7 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <dwmapi.h>
 #include <objidl.h>
 #include <gdiplus.h>
@@ -13,12 +14,15 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <cstdio>
 #include <cwctype>
 #include <exception>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <thread>
@@ -30,6 +34,7 @@
 #include "trustdb.h"
 #include "resources.h"
 #include "icons.h"
+#include "version.h"
 
 static const wchar_t* APP_TITLE = L"Dissar";
 static const wchar_t* FONT_FACE = L"Crumbline";
@@ -47,6 +52,9 @@ static const COLORREF C_BLACK = RGB(0, 0, 0);
 static const COLORREF C_WAIT_BG = RGB(0x43, 0x41, 0x4f);
 static const COLORREF C_TOGGLE_OFF = RGB(0x8a, 0x88, 0x98);
 static const COLORREF C_WAIT_SPIN = RGB(0xd9, 0xd9, 0xd9);   
+static const COLORREF C_MENU_BG = RGB(0x26, 0x24, 0x30);
+static const COLORREF C_MENU_HOVER = RGB(0x43, 0x41, 0x4f);
+static const COLORREF C_SHADOW = RGB(0x0a, 0x09, 0x0f);
 
 struct LRect { int l, t, r, b; };
 static const LRect ZONE_RECT{ 88, 80, 673, 130 };
@@ -61,7 +69,7 @@ static const int SPIN_SIZE = SPIN_CELL * 3 + SPIN_GAP * 2;
 
 enum class Mode { Idle, Busy, Done };
 enum class Level { Safe, Suspicious, Dangerous };
-enum class ResultView { Reasons, Code, Listing };
+enum class ResultView { Reasons, Code, Listing, Die };
 
 struct LevelStyle {
     COLORREF bar;     
@@ -145,6 +153,8 @@ struct HistEntry {
     std::shared_ptr<Report> disasm;   
     bool mode_disasm = false;         
     Level level = Level::Safe;
+    int score = 0;                     // сохраняется вместе с историей
+    std::string sha256;                // ключ файла результата на диске
 };
 static std::vector<HistEntry> g_history;
 static size_t g_hist_idx = 0;
@@ -202,6 +212,25 @@ static std::wstring utf8_to_wide(const std::string& s) {
     return w;
 }
 
+static std::string wide_to_utf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string s((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+// Папка данных Dissar: %LOCALAPPDATA%\Dissar (загрузки, базы, история, настройки).
+static std::wstring data_dir() {
+    wchar_t appdata[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", appdata, MAX_PATH);
+    if (!n || n >= MAX_PATH) return {};
+    std::wstring dir = std::wstring(appdata) + L"\\Dissar";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
 static const HistEntry* cur_entry() {
     return g_history.empty() ? nullptr : &g_history[g_hist_idx];
 }
@@ -224,21 +253,33 @@ static const Report* cur_report() {
     return entry_report(cur_entry());
 }
 
+static bool url_is_http(const std::string& u) {
+    return (u.size() >= 7 && _strnicmp(u.c_str(), "http://", 7) == 0) ||
+           (u.size() >= 8 && _strnicmp(u.c_str(), "https://", 8) == 0);
+}
+
+static bool url_is_insecure_http(const std::string& u) {
+    return u.size() >= 7 && _strnicmp(u.c_str(), "http://", 7) == 0;
+}
+
 static const DownloadCandidate* downloadable_candidate(const Report* r) {
     if (!r) return nullptr;
     for (const auto& u : r->downloads)
-        if (u.url.rfind("https://", 0) == 0) return &u;
+        if (url_is_http(u.url)) return &u;
     return nullptr;
 }
 
 static size_t view_rows(ResultView v) {
-    return v == ResultView::Listing ? 10 : 4;
+    if (v == ResultView::Listing) return 10;
+    if (v == ResultView::Die) return 7;
+    return 4;
 }
 
 static size_t view_count(const Report* r, ResultView v) {
     if (!r) return 0;
     if (v == ResultView::Reasons) return r->findings.size();
     if (v == ResultView::Code) return r->disasm.findings.size();
+    if (v == ResultView::Die) return r->die.size();
     return r->disasm.insns.size();
 }
 
@@ -523,9 +564,13 @@ static const LRect PROMPT_BTN{ 633, 176, 659, 202 };
 static const LRect DOWNLOAD_BTN{ 470, 406, 659, 430 };
 
 static const LRect TAB_REASONS{ 88, 178, 160, 200 };
-static const LRect TAB_CODE{ 166, 178, 220, 200 };
-static const LRect TAB_LISTING{ 226, 178, 306, 200 };
-static const LRect TOGGLE_HIT{ 126, 16, 310, 44 };
+static const LRect TAB_DIE{ 166, 178, 212, 200 };
+static const LRect TAB_CODE{ 218, 178, 262, 200 };
+static const LRect TAB_LISTING{ 268, 178, 348, 200 };
+static const LRect MENU_BTN{ 126, 16, 212, 46 };
+static const LRect MENU_PANEL{ 118, 52, 342, 196 };
+static const LRect HIST_PANEL{ 100, 76, 660, 436 };
+static const LRect ENABLE_DISASM_BOX{ 102, 210, 122, 230 };
 
 static void draw_chevron(HDC dc, const LRect& box, bool left, COLORREF c) {
     const int cx = (box.l + box.r) / 2, cy = (box.t + box.b) / 2;
@@ -560,45 +605,359 @@ static void draw_download_button(HDC dc, const LRect& box) {
            L"Скачать и проверить", g_f10, C_BLACK);
 }
 
-static bool g_toggle_on = false;        
-static double g_toggle_pos = 0.0;       
-static const UINT TOGGLE_TIMER = 3;
-static const COLORREF C_TOGGLE_TRACK_OFF = RGB(0x43, 0x41, 0x4f);
-static const COLORREF C_TOGGLE_TRACK_ON = RGB(0xd9, 0xd9, 0xd9);
-static const COLORREF C_TOGGLE_KNOB_OFF = RGB(0x8a, 0x88, 0x98);
-static const COLORREF C_TOGGLE_KNOB_ON = RGB(0x18, 0x17, 0x1f);
+static bool g_toggle_on = false;
+static bool g_menu_open = false;
+static int g_menu_hover = -1;
+static bool g_menu_btn_hover = false;
+static bool g_history_open = false;
+static int g_history_hover = -1;
+static size_t g_hist_scroll = 0;
 
-static COLORREF lerp_color(COLORREF a, COLORREF b, double t) {
-    auto ch = [t](int x, int y) { return (int)std::lround(x + (y - x) * t); };
-    return RGB(ch(GetRValue(a), GetRValue(b)), ch(GetGValue(a), GetGValue(b)), ch(GetBValue(a), GetBValue(b)));
+static void set_disasm_mode(bool on);
+
+static std::wstring config_path() {
+    const std::wstring dir = data_dir();
+    if (dir.empty()) return {};
+    return dir + L"\\settings.ini";
 }
 
-static void set_title_toggle(HWND hwnd, bool on) {
-    g_toggle_on = on;
-    SetTimer(hwnd, TOGGLE_TIMER, 16, nullptr);
+static std::wstring history_path() {
+    const std::wstring dir = data_dir();
+    if (dir.empty()) return {};
+    return dir + L"\\history.txt";
 }
 
-static void step_title_toggle(HWND hwnd) {
-    const double target = g_toggle_on ? 1.0 : 0.0;
-    g_toggle_pos += (target - g_toggle_pos) * 0.25;
-    if (std::fabs(target - g_toggle_pos) < 0.02) {
-        g_toggle_pos = target;
-        KillTimer(hwnd, TOGGLE_TIMER);
+static void load_settings() {
+    const std::wstring path = config_path();
+    if (path.empty()) return;
+    g_toggle_on = GetPrivateProfileIntW(L"Main", L"disasm", 0, path.c_str()) != 0;
+}
+
+static void save_disasm_setting(bool on) {
+    const std::wstring path = config_path();
+    if (path.empty()) return;
+    WritePrivateProfileStringW(L"Main", L"disasm", on ? L"1" : L"0", path.c_str());
+}
+
+// История сканирования хранится в %LOCALAPPDATA%\Dissar\history.txt:
+// на каждой строке score, level, disasm, sha256 и путь, разделённые табуляцией.
+static void save_history() {
+    const std::wstring path = history_path();
+    if (path.empty()) return;
+    std::string out;
+    for (const auto& e : g_history) {
+        out += std::to_string(e.score);
+        out += '\t';
+        out += std::to_string((int)e.level);
+        out += '\t';
+        out += e.mode_disasm ? '1' : '0';
+        out += '\t';
+        out += e.sha256;
+        out += '\t';
+        out += wide_to_utf8(e.path);
+        out += '\n';
     }
-    InvalidateRect(hwnd, nullptr, FALSE);
+    std::ofstream f(path.c_str(), std::ios::binary | std::ios::trunc);
+    if (f) f.write(out.data(), (std::streamsize)out.size());
 }
 
-static void draw_title_toggle(HDC dc, int l, int t) {
-    const int w = 40, h = 20;
-    const double p = g_toggle_pos;
-    const COLORREF track = lerp_color(C_TOGGLE_TRACK_OFF, C_TOGGLE_TRACK_ON, p);
-    const COLORREF knob = lerp_color(C_TOGGLE_KNOB_OFF, C_TOGGLE_KNOB_ON, p);
+static void load_history() {
+    g_history.clear();
+    const std::wstring path = history_path();
+    if (path.empty()) return;
+    std::ifstream f(path.c_str(), std::ios::binary);
+    if (!f) return;
+    std::string data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 
-    fill_l(dc, l + 2, t, l + w - 2, t + h, track);
-    fill_l(dc, l, t + 2, l + w, t + h - 2, track);
+    size_t pos = 0;
+    while (pos < data.size()) {
+        size_t nl = data.find('\n', pos);
+        if (nl == std::string::npos) nl = data.size();
+        std::string line = data.substr(pos, nl - pos);
+        pos = nl + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
 
-    const int kx = (int)std::lround((l + 3) + (w - 18) * p);
-    fill_l(dc, kx, t + 4, kx + 12, t + 16, knob);
+        const size_t t1 = line.find('\t');
+        if (t1 == std::string::npos) continue;
+        const size_t t2 = line.find('\t', t1 + 1);
+        if (t2 == std::string::npos) continue;
+        const size_t t3 = line.find('\t', t2 + 1);
+        if (t3 == std::string::npos) continue;
+        const size_t t4 = line.find('\t', t3 + 1);
+        if (t4 == std::string::npos) continue;
+
+        HistEntry e;
+        e.score = std::atoi(line.substr(0, t1).c_str());
+        const int lvl = std::atoi(line.substr(t1 + 1, t2 - t1 - 1).c_str());
+        e.level = (lvl >= 0 && lvl <= 2) ? (Level)lvl : Level::Safe;
+        e.mode_disasm = (t3 - t2 - 1 == 1) && line[t2 + 1] == '1';
+        e.sha256 = line.substr(t3 + 1, t4 - t3 - 1);
+        e.path = utf8_to_wide(line.substr(t4 + 1));
+        e.name = base_name(e.path);
+        if (!e.path.empty() || !e.sha256.empty()) g_history.push_back(std::move(e));
+    }
+    while (g_history.size() > HISTORY_LIMIT)
+        g_history.erase(g_history.begin());
+    if (!g_history.empty()) g_hist_idx = g_history.size() - 1;
+}
+
+// Полные результаты сохраняются в %LOCALAPPDATA%\Dissar\results\<sha256>.bin
+// и <sha256>.d.bin (для дизассемблированного варианта). Загружаются по запросу.
+static std::wstring results_dir() {
+    const std::wstring dir = data_dir() + L"\\results";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
+static std::wstring result_file(const std::string& sha256, bool disasm) {
+    std::wstring name = utf8_to_wide(sha256) + (disasm ? L".d.bin" : L".bin");
+    return results_dir() + L"\\" + name;
+}
+
+namespace report_io {
+
+struct Writer {
+    std::vector<uint8_t> b;
+    void u8(uint8_t v) { b.push_back(v); }
+    void u16(uint16_t v) { for (int i = 0; i < 2; ++i) u8((uint8_t)((v >> (8 * i)) & 0xff)); }
+    void u32(uint32_t v) { for (int i = 0; i < 4; ++i) u8((uint8_t)((v >> (8 * i)) & 0xff)); }
+    void u64(uint64_t v) { for (int i = 0; i < 8; ++i) u8((uint8_t)((v >> (8 * i)) & 0xff)); }
+    void i32(int32_t v) { u32((uint32_t)v); }
+    void str(const std::string& s) {
+        u32((uint32_t)s.size());
+        b.insert(b.end(), s.begin(), s.end());
+    }
+};
+
+struct Reader {
+    const uint8_t* p = nullptr;
+    size_t n = 0, pos = 0;
+    bool ok = true;
+    uint8_t u8() { if (pos >= n) { ok = false; return 0; } return p[pos++]; }
+    uint16_t u16() { uint16_t v = 0; for (int i = 0; i < 2; ++i) v |= (uint16_t)u8() << (8 * i); return v; }
+    uint32_t u32() { uint32_t v = 0; for (int i = 0; i < 4; ++i) v |= (uint32_t)u8() << (8 * i); return v; }
+    uint64_t u64() { uint64_t v = 0; for (int i = 0; i < 8; ++i) v |= (uint64_t)u8() << (8 * i); return v; }
+    int32_t i32() { return (int32_t)u32(); }
+    std::string str() {
+        uint32_t len = u32();
+        if (!ok || pos + len > n) { ok = false; return {}; }
+        std::string s((const char*)(p + pos), len);
+        pos += len;
+        return s;
+    }
+};
+
+static void w_die(Writer& w, const DieDetect& d) {
+    w.str(d.type); w.str(d.name); w.str(d.version); w.str(d.info);
+}
+static DieDetect r_die(Reader& rd) {
+    DieDetect d;
+    d.type = rd.str(); d.name = rd.str(); d.version = rd.str(); d.info = rd.str();
+    return d;
+}
+static void w_dl(Writer& w, const DownloadCandidate& d) {
+    w.str(d.url); w.str(d.host); w.u8(d.payload ? 1 : 0); w.u8(d.update_like ? 1 : 0);
+}
+static DownloadCandidate r_dl(Reader& rd) {
+    DownloadCandidate d;
+    d.url = rd.str(); d.host = rd.str(); d.payload = rd.u8() != 0; d.update_like = rd.u8() != 0;
+    return d;
+}
+static void w_insn(Writer& w, const DisasmInsn& x) {
+    w.u64(x.addr); w.u64(x.func); w.u8(x.len); w.str(x.bytes); w.str(x.text); w.str(x.note);
+}
+static DisasmInsn r_insn(Reader& rd) {
+    DisasmInsn x;
+    x.addr = rd.u64(); x.func = rd.u64(); x.len = rd.u8();
+    x.bytes = rd.str(); x.text = rd.str(); x.note = rd.str();
+    return x;
+}
+static void w_find(Writer& w, const DisasmFinding& x) {
+    w.u64(x.addr); w.u64(x.func); w.str(x.function); w.i32((int32_t)x.kind);
+    w.str(x.type); w.u8(x.exact ? 1 : 0); w.str(x.evidence); w.str(x.explanation);
+    w.i32(x.points); w.u8(x.scored ? 1 : 0);
+}
+static DisasmFinding r_find(Reader& rd) {
+    DisasmFinding x;
+    x.addr = rd.u64(); x.func = rd.u64(); x.function = rd.str();
+    x.kind = (DisasmKind)rd.i32(); x.type = rd.str(); x.exact = rd.u8() != 0;
+    x.evidence = rd.str(); x.explanation = rd.str(); x.points = rd.i32(); x.scored = rd.u8() != 0;
+    return x;
+}
+
+static void write_report(Writer& w, const Report& r) {
+    w.str(r.path);
+    w.u64(r.size);
+    w.str(r.sha256);
+    w.str(r.signature);
+    w.str(r.signer);
+    w.i32(r.score);
+    w.str(r.verdict);
+
+    w.u32((uint32_t)r.findings.size());
+    for (const auto& f : r.findings) { w.i32(f.first); w.str(f.second); }
+    w.u32((uint32_t)r.info.size());
+    for (const auto& s : r.info) w.str(s);
+
+    w.str(r.die_filetype);
+    w.str(r.die_status);
+    w.u8(r.unpack_ok ? 1 : 0);
+    w.str(r.unpack_status);
+    w.str(r.unpack_tool);
+    w.str(r.unpack_sha256);
+    w.u64(r.unpack_size);
+    w.u32((uint32_t)r.die.size());
+    for (const auto& d : r.die) w_die(w, d);
+    w.u32((uint32_t)r.downloads.size());
+    for (const auto& d : r.downloads) w_dl(w, d);
+
+    const DisasmResult& d = r.disasm;
+    w.u8(d.attempted ? 1 : 0);
+    w.u8(d.ok ? 1 : 0);
+    w.u8(d.partial ? 1 : 0);
+    w.str(d.status);
+    w.str(d.partial_reason);
+    w.u8(d.is64 ? 1 : 0);
+    w.u16(d.machine);
+    w.str(d.arch);
+    w.u64(d.function_count);
+    w.u64(d.instruction_count);
+    w.u32((uint32_t)d.insns.size());
+    for (const auto& x : d.insns) w_insn(w, x);
+    w.u32((uint32_t)d.findings.size());
+    for (const auto& x : d.findings) w_find(w, x);
+}
+
+static bool read_report(Reader& rd, Report& r) {
+    r.path = rd.str();
+    r.size = rd.u64();
+    r.sha256 = rd.str();
+    r.signature = rd.str();
+    r.signer = rd.str();
+    r.score = rd.i32();
+    r.verdict = rd.str();
+
+    const uint32_t nf = rd.u32();
+    if (rd.ok && nf <= 2000000) for (uint32_t i = 0; i < nf; ++i) {
+        int p = rd.i32(); std::string t = rd.str();
+        r.findings.emplace_back(p, std::move(t));
+    }
+    const uint32_t ni = rd.u32();
+    if (rd.ok && ni <= 2000000) for (uint32_t i = 0; i < ni; ++i) r.info.push_back(rd.str());
+
+    r.die_filetype = rd.str();
+    r.die_status = rd.str();
+    r.unpack_ok = rd.u8() != 0;
+    r.unpack_status = rd.str();
+    r.unpack_tool = rd.str();
+    r.unpack_sha256 = rd.str();
+    r.unpack_size = rd.u64();
+    const uint32_t nd = rd.u32();
+    if (rd.ok && nd <= 2000000) for (uint32_t i = 0; i < nd; ++i) r.die.push_back(r_die(rd));
+    const uint32_t nq = rd.u32();
+    if (rd.ok && nq <= 2000000) for (uint32_t i = 0; i < nq; ++i) r.downloads.push_back(r_dl(rd));
+
+    DisasmResult& d = r.disasm;
+    d.attempted = rd.u8() != 0;
+    d.ok = rd.u8() != 0;
+    d.partial = rd.u8() != 0;
+    d.status = rd.str();
+    d.partial_reason = rd.str();
+    d.is64 = rd.u8() != 0;
+    d.machine = rd.u16();
+    d.arch = rd.str();
+    d.function_count = rd.u64();
+    d.instruction_count = rd.u64();
+    const uint32_t nx = rd.u32();
+    if (rd.ok && nx <= 4000000) for (uint32_t i = 0; i < nx; ++i) d.insns.push_back(r_insn(rd));
+    const uint32_t ny = rd.u32();
+    if (rd.ok && ny <= 4000000) for (uint32_t i = 0; i < ny; ++i) d.findings.push_back(r_find(rd));
+
+    return rd.ok;
+}
+
+}  // namespace report_io
+
+static void save_result(const Report& r, bool disasm) {
+    if (r.sha256.empty()) return;
+    report_io::Writer w;
+    report_io::write_report(w, r);
+    const std::wstring path = result_file(r.sha256, disasm);
+    std::ofstream f(path.c_str(), std::ios::binary | std::ios::trunc);
+    if (f) f.write((const char*)w.b.data(), (std::streamsize)w.b.size());
+}
+
+static bool load_result(const std::string& sha256, bool disasm, Report& out) {
+    if (sha256.empty()) return false;
+    const std::wstring path = result_file(sha256, disasm);
+    std::ifstream f(path.c_str(), std::ios::binary);
+    if (!f) return false;
+    std::string data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    report_io::Reader rd;
+    rd.p = (const uint8_t*)data.data();
+    rd.n = data.size();
+    return report_io::read_report(rd, out);
+}
+
+// Суммарный размер папки данных Dissar (для подписи «Занято ... МБ»).
+static uint64_t dir_size_recursive(const std::wstring& dir) {
+    uint64_t total = 0;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        const std::wstring p = dir + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            total += dir_size_recursive(p);
+        else {
+            ULARGE_INTEGER sz;
+            sz.LowPart = fd.nFileSizeLow;
+            sz.HighPart = fd.nFileSizeHigh;
+            total += sz.QuadPart;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return total;
+}
+
+static double g_occupied_mb = 0.0;
+
+static void refresh_occupied() {
+    const std::wstring dir = data_dir();
+    g_occupied_mb = dir.empty() ? 0.0
+                                : (double)dir_size_recursive(dir) / (1024.0 * 1024.0);
+}
+
+// Синхронизация состояния галочки без повторного анализа (навигация по истории).
+static void set_title_toggle(HWND hwnd, bool on) {
+    (void)hwnd;
+    g_toggle_on = on;
+}
+
+static void toggle_disasm(HWND hwnd) {
+    g_toggle_on = !g_toggle_on;
+    save_disasm_setting(g_toggle_on);
+    if (g_mode == Mode::Done && cur_entry())
+        set_disasm_mode(g_toggle_on);
+}
+
+static void enable_disasm(HWND hwnd) {
+    g_toggle_on = true;
+    save_disasm_setting(true);
+    if (g_mode == Mode::Done && cur_entry())
+        set_disasm_mode(true);
+}
+
+static LRect menu_item_rect(int i) {
+    const int t = 58 + i * 34;
+    return LRect{ MENU_PANEL.l + 8, t, MENU_PANEL.r - 8, t + 30 };
+}
+
+static void draw_checkbox(HDC dc, int l, int t, int s, bool checked, COLORREF fg) {
+    frame_l(dc, l, t, l + s, t + s, 1, fg);
+    if (checked) fill_l(dc, l + 3, t + 3, l + s - 3, t + s - 3, fg);
 }
 
 static std::wstring addr_wide(uint64_t a) {
@@ -624,11 +983,95 @@ static void draw_result_tab(HDC dc, const LRect& box, const wchar_t* label, bool
     if (active) fill_l(dc, box.l, box.b - 2, box.r, box.b, C_LIGHT);
 }
 
+static void draw_menu_button(HDC dc) {
+    const bool hover = g_menu_btn_hover || g_menu_open;
+    const COLORREF bg = hover ? C_LIGHT : C_WAIT_BG;
+    const COLORREF fg = hover ? C_BLACK : C_LIGHT;
+    fill_l(dc, MENU_BTN.l, MENU_BTN.t, MENU_BTN.r, MENU_BTN.b, bg);
+    frame_l(dc, MENU_BTN.l, MENU_BTN.t, MENU_BTN.r, MENU_BTN.b, 1,
+            hover ? C_BLACK : C_WINDOW_BORDER);
+    const int iw = MENU_BTN.r - MENU_BTN.l;
+    const int ih = MENU_BTN.b - MENU_BTN.t;
+    draw_icon(dc, ICON_MENU, MENU_BTN.l + (iw - 16) / 2, MENU_BTN.t + (ih - 16) / 2, 16, 16, fg);
+}
+
+static void draw_menu_panel(HDC dc) {
+    fill_l(dc, MENU_PANEL.l + 3, MENU_PANEL.t + 5, MENU_PANEL.r + 3, MENU_PANEL.b + 5, C_SHADOW);
+    fill_l(dc, MENU_PANEL.l, MENU_PANEL.t, MENU_PANEL.r, MENU_PANEL.b, C_MENU_BG);
+    frame_l(dc, MENU_PANEL.l, MENU_PANEL.t, MENU_PANEL.r, MENU_PANEL.b, 1, C_WINDOW_BORDER);
+
+    static const wchar_t* labels[4] = {
+        L"Дизассемблировать", L"Локальные файлы", L"История сканирования", L"Очистить файлы Dissar"
+    };
+    for (int i = 0; i < 4; ++i) {
+        const LRect r = menu_item_rect(i);
+        if (g_menu_hover == i) fill_l(dc, r.l, r.t, r.r, r.b, C_MENU_HOVER);
+        if (i == 0) {
+            draw_checkbox(dc, r.l + 2, r.t + 7, 16, g_toggle_on, C_LIGHT);
+            text_l(dc, r.l + 26, r.t + 8, r.r - r.l - 30, 16, labels[i], g_f13, C_LIGHT);
+        } else {
+            text_l(dc, r.l + 24, r.t + 8, r.r - r.l - 28, 16, labels[i], g_f13, C_LIGHT);
+        }
+    }
+}
+
+static void draw_history_panel(HDC dc) {
+    fill_l(dc, HIST_PANEL.l + 3, HIST_PANEL.t + 5, HIST_PANEL.r + 3, HIST_PANEL.b + 5, C_SHADOW);
+    fill_l(dc, HIST_PANEL.l, HIST_PANEL.t, HIST_PANEL.r, HIST_PANEL.b, C_MENU_BG);
+    frame_l(dc, HIST_PANEL.l, HIST_PANEL.t, HIST_PANEL.r, HIST_PANEL.b, 1, C_WINDOW_BORDER);
+    text_l(dc, HIST_PANEL.l + 14, HIST_PANEL.t + 7, 320, 16, L"История сканирования", g_f13, C_LIGHT);
+
+    if (g_history.empty()) {
+        text_l(dc, HIST_PANEL.l + 14, HIST_PANEL.t + 34, 320, 16, L"История пуста.", g_f10, C_TOGGLE_OFF);
+        return;
+    }
+
+    const int top = HIST_PANEL.t + 30;
+    const int row_h = 30;
+    const int visible = (HIST_PANEL.b - top - 8) / row_h;
+    const size_t n = g_history.size();
+    const size_t maxs = n > (size_t)visible ? n - (size_t)visible : 0;
+    const size_t start = std::min(g_hist_scroll, maxs);
+
+    for (int k = 0; k < visible && start + k < n; ++k) {
+        const size_t i = start + k;
+        const int y = top + k * row_h;
+        const LRect rr{ HIST_PANEL.l + 8, y, HIST_PANEL.r - 8, y + row_h - 2 };
+        const bool selected = (i == g_hist_idx);
+        if (g_history_hover == (int)i)
+            fill_l(dc, rr.l, rr.t, rr.r, rr.b, C_MENU_HOVER);
+        else if (selected)
+            fill_l(dc, rr.l, rr.t, rr.r, rr.b, C_WAIT_BG);
+
+        const LevelStyle ls = style_of(g_history[i].level);
+        fill_l(dc, rr.l + 4, rr.t + 9, rr.l + 16, rr.t + 21, ls.icon);
+        text_l(dc, rr.l + 26, rr.t + 7, rr.r - rr.l - 110, 16,
+               g_history[i].name, g_f13, C_LIGHT);
+        std::wstring score = L"баллов: " + std::to_wstring(g_history[i].score);
+        SelectObject(dc, g_f10);
+        SetTextColor(dc, C_TOGGLE_OFF);
+        SetBkMode(dc, TRANSPARENT);
+        RECT sr = dev(rr.r - 104, rr.t + 8, rr.r - 8, rr.t + 22);
+        DrawTextW(dc, score.c_str(), (int)score.size(), &sr,
+                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
+    if (n > (size_t)visible) {
+        const int x = HIST_PANEL.r - 6;
+        const int h = HIST_PANEL.b - top - 8;
+        const int thumb = std::max(20, (int)(h * visible / (int)n));
+        const int pos = maxs ? (int)((long long)(h - thumb) * (long long)start / (long long)maxs) : 0;
+        fill_l(dc, x, top, x + 3, HIST_PANEL.b - 8, C_WAIT_BG);
+        fill_l(dc, x, top + pos, x + 3, top + pos + thumb, C_LIGHT);
+    }
+}
+
 static void draw_code_view(HDC dc, const Report& rep, const LevelStyle& st) {
     const DisasmResult& d = rep.disasm;
     if (!d.attempted) {
-        text_l(dc, 102, 230, 540, 16,
-               L"Включите «Дизассемблировать» и повторите анализ.", g_f13, C_LIGHT);
+        draw_checkbox(dc, ENABLE_DISASM_BOX.l, ENABLE_DISASM_BOX.t, 20, false, C_LIGHT);
+        text_l(dc, ENABLE_DISASM_BOX.r + 8, ENABLE_DISASM_BOX.t + 2, 400, 16,
+               L"Включить дизассемблирование", g_f13, C_LIGHT);
         return;
     }
     if (!d.ok) {
@@ -656,11 +1099,50 @@ static void draw_code_view(HDC dc, const Report& rep, const LevelStyle& st) {
     draw_scrollbar(dc, n, max_rows, 206, 406);
 }
 
+static void draw_die_view(HDC dc, const Report& rep) {
+    if (!rep.die_status.empty()) {
+        text_l(dc, 102, 206, 540, 16,
+               L"Detect It Easy: " + utf8_to_wide(rep.die_status), g_f13, C_LIGHT);
+        return;
+    }
+    if (rep.die.empty()) {
+        text_l(dc, 102, 206, 540, 16,
+               L"Detect It Easy ничего не распознал.", g_f13, C_LIGHT);
+        return;
+    }
+
+    int y = 204;
+    if (!rep.unpack_status.empty()) {
+        text_l(dc, 102, y, 540, 14,
+               L"Распаковка: " + utf8_to_wide(rep.unpack_status), g_f10,
+               rep.unpack_ok ? C_LIGHT : style_of(Level::Suspicious).icon);
+        y += 18;
+    }
+    if (!rep.die_filetype.empty()) {
+        text_l(dc, 102, y, 540, 14,
+               L"Формат по DIE: " + utf8_to_wide(rep.die_filetype), g_f10, C_TOGGLE_OFF);
+        y += 18;
+    }
+
+    const size_t max_rows = view_rows(ResultView::Die);
+    const size_t n = rep.die.size();
+    const size_t start = std::min(g_reason_scroll, n > max_rows ? n - max_rows : 0);
+    for (size_t k = 0; k < max_rows && start + k < n; ++k) {
+        const DieDetect& d = rep.die[start + k];
+        std::wstring line = utf8_to_wide(die_type_label(d.type)) + L": " + utf8_to_wide(d.name);
+        if (!d.version.empty()) line += L" " + utf8_to_wide(d.version);
+        if (!d.info.empty()) line += L" (" + utf8_to_wide(d.info) + L")";
+        text_l(dc, 102, y + 16 + 26 * (int)k, 540, 16, line, g_f13, C_LIGHT);
+    }
+    draw_scrollbar(dc, n, max_rows, y + 16, 430);
+}
+
 static void draw_listing_view(HDC dc, const Report& rep) {
     const DisasmResult& d = rep.disasm;
     if (!d.attempted) {
-        text_l(dc, 102, 230, 540, 16,
-               L"Включите «Дизассемблировать» и повторите анализ.", g_f13, C_LIGHT);
+        draw_checkbox(dc, ENABLE_DISASM_BOX.l, ENABLE_DISASM_BOX.t, 20, false, C_LIGHT);
+        text_l(dc, ENABLE_DISASM_BOX.r + 8, ENABLE_DISASM_BOX.t + 2, 400, 16,
+               L"Включить дизассемблирование", g_f13, C_LIGHT);
         return;
     }
     if (!d.ok) {
@@ -695,8 +1177,7 @@ static void paint_main(HDC dc, int cw, int ch) {
     SetViewportOrgEx(dc, v.ox, v.oy, nullptr);
 
     text_l(dc, 25, 14, 300, 30, L"Dissar", g_f24b, C_LIGHT);
-    draw_title_toggle(dc, 130, 20);
-    text_l(dc, 178, 23, 200, 16, L"Дизассемблировать", g_f13, C_LIGHT);
+    draw_menu_button(dc);
     draw_icon(dc, ICON_COLLAPSE_BUTTON, 635, 30, 20, 5, C_LIGHT);
     draw_icon(dc, ICON_EXPAND_BUTTON, 675, 15, 20, 20, C_LIGHT);
     draw_icon(dc, ICON_CLOSE_BUTTON, 715, 15, 20, 20, C_LIGHT);
@@ -716,6 +1197,14 @@ static void paint_main(HDC dc, int cw, int ch) {
         const Report& rep = *rp;
         const Level lvl = e->level;
         const LevelStyle st = style_of(lvl);
+        if (!rep.unpack_status.empty()) {
+            const std::wstring us = rep.unpack_ok
+                ? (utf8_to_wide(rep.unpack_tool.empty() ? "DIE" : rep.unpack_tool) +
+                   L": распаковано, анализ по распакованному файлу")
+                : std::wstring(L"Не удалось распаковать — подробности на вкладке DIE");
+            text_l(dc, 102, 113, 530, 14, us, g_f10,
+                   rep.unpack_ok ? C_BLACK : style_of(Level::Suspicious).text);
+        }
         const Icon& face = lvl == Level::Dangerous ? ICON_DANGEROUS
                          : lvl == Level::Suspicious ? ICON_SUSPICIOUS : ICON_SAFE;
         draw_icon(dc, face, 616, 90, 30, 30, st.icon);
@@ -738,6 +1227,7 @@ static void paint_main(HDC dc, int cw, int ch) {
         }
 
         draw_result_tab(dc, TAB_REASONS, L"Причины", g_view == ResultView::Reasons);
+        draw_result_tab(dc, TAB_DIE, L"DIE", g_view == ResultView::Die);
         draw_result_tab(dc, TAB_CODE, L"Код", g_view == ResultView::Code);
         draw_result_tab(dc, TAB_LISTING, L"Листинг", g_view == ResultView::Listing);
 
@@ -761,15 +1251,18 @@ static void paint_main(HDC dc, int cw, int ch) {
             draw_scrollbar(dc, n, max_rows, 208, 408);
             if (!rep.downloads.empty()) {
                 const DownloadCandidate* u = downloadable_candidate(&rep);
-                const bool https = u != nullptr;
+                const bool http = u && url_is_insecure_http(u->url);
                 text_l(dc, 102, 408, 350, 16,
-                       https ? L"Найдена возможная загрузка (HTTPS)"
-                             : L"Найдена HTTP-ссылка: загрузка заблокирована",
-                       g_f10, https ? C_LIGHT : C_TOGGLE_OFF);
-                if (https) draw_download_button(dc, DOWNLOAD_BTN);
+                       !u ? L"Ссылка для загрузки не распознана"
+                          : http ? L"Найдена возможная загрузка (HTTP)"
+                                 : L"Найдена возможная загрузка (HTTPS)",
+                       g_f10, u ? C_LIGHT : C_TOGGLE_OFF);
+                if (u) draw_download_button(dc, DOWNLOAD_BTN);
             }
         } else if (g_view == ResultView::Code) {
             draw_code_view(dc, rep, st);
+        } else if (g_view == ResultView::Die) {
+            draw_die_view(dc, rep);
         } else {
             draw_listing_view(dc, rep);
         }
@@ -820,6 +1313,28 @@ static void paint_main(HDC dc, int cw, int ch) {
             text_l(dc, 36, 419, 250, 16, L"Не удалось обновить базу адресов", g_f13, C_BLACK);
         }
     }
+
+    {
+        const std::wstring ver = L"v" + std::to_wstring(DISSAR_VERSION_MAJOR) + L"." +
+                                 std::to_wstring(DISSAR_VERSION_MINOR) + L"." +
+                                 std::to_wstring(DISSAR_VERSION_PATCH);
+        SelectObject(dc, g_f10);
+        SetTextColor(dc, C_TOGGLE_OFF);
+        SetBkMode(dc, TRANSPARENT);
+        RECT vr = dev(600, 496, 736, 512);
+        DrawTextW(dc, ver.c_str(), (int)ver.size(), &vr,
+                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
+    {
+        draw_icon(dc, ICON_STORAGE, 24, 497, 14, 14, C_TOGGLE_OFF);
+        wchar_t occ[64];
+        swprintf_s(occ, 64, L"%.1f МБ", g_occupied_mb);
+        text_l(dc, 42, 498, 200, 14, occ, g_f10, C_TOGGLE_OFF);
+    }
+
+    if (g_menu_open) draw_menu_panel(dc);
+    if (g_history_open) draw_history_panel(dc);
 
     SetViewportOrgEx(dc, 0, 0, nullptr);
 
@@ -1020,7 +1535,75 @@ static void start_db_update(unsigned connect_timeout_ms) {
     });
 }
 
-static void analyze_and_show(const std::wstring& path) {
+static bool is_lnk_path(const std::wstring& p) {
+    return p.size() >= 4 && _wcsicmp(p.c_str() + p.size() - 4, L".lnk") == 0;
+}
+
+// Читает цель ярлыка, не вызывая IShellLink::Resolve: Resolve может запустить
+// установку MSI-ярлыка или обращаться к сети, а анализатор ничего не должен
+// делать с файлом, кроме чтения. Цепочки ярлыков на ярлыки проходятся до конца.
+static bool shortcut_target(const std::wstring& lnk, std::wstring& out) {
+    const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool usable = SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE;
+    if (!usable) return false;
+
+    bool ok = false;
+    std::wstring cur = lnk;
+    for (int depth = 0; depth < 8; ++depth) {
+        IShellLinkW* link = nullptr;
+        if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_IShellLinkW, reinterpret_cast<void**>(&link))))
+            break;
+
+        bool got = false;
+        IPersistFile* file = nullptr;
+        if (SUCCEEDED(link->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&file)))) {
+            if (SUCCEEDED(file->Load(cur.c_str(), STGM_READ))) {
+                wchar_t raw[MAX_PATH * 2] = {};
+                if (SUCCEEDED(link->GetPath(raw, MAX_PATH * 2, nullptr, SLGP_RAWPATH)) && raw[0]) {
+                    wchar_t expanded[MAX_PATH * 2] = {};
+                    if (ExpandEnvironmentStringsW(raw, expanded, MAX_PATH * 2) > 0) {
+                        cur = expanded;
+                        got = true;
+                    }
+                }
+            }
+            file->Release();
+        }
+        link->Release();
+
+        if (!got) break;
+        if (!is_lnk_path(cur)) {
+            ok = true;
+            break;
+        }
+    }
+
+    if (SUCCEEDED(hr)) CoUninitialize();
+    if (ok) out = cur;
+    return ok;
+}
+
+static void analyze_and_show(const std::wstring& input) {
+    std::wstring path = input;
+    if (is_lnk_path(path)) {
+        std::wstring target;
+        if (!shortcut_target(path, target)) {
+            MessageBoxW(g_hwnd,
+                L"Ярлык не указывает на обычный файл, который можно проверить.",
+                APP_TITLE, MB_OK | MB_ICONWARNING);
+            return;
+        }
+        const DWORD attr = GetFileAttributesW(target.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            MessageBoxW(g_hwnd,
+                (L"Файл, на который указывает ярлык, не найден:\n\n" + target).c_str(),
+                APP_TITLE, MB_OK | MB_ICONWARNING);
+            return;
+        }
+        path = target;
+    }
+
     if (!is_dangerous_ext(path)) {
         MessageBoxW(g_hwnd,
             L"Этот тип файла не принимается.\n\n"
@@ -1078,6 +1661,57 @@ static void open_file_dialog() {
     ofn.nMaxFile = MAX_PATH;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
     if (GetOpenFileNameW(&ofn)) analyze_and_show(buf);
+}
+
+static void clear_dissar_files(HWND hwnd) {
+    const int r = MessageBoxW(hwnd,
+        L"Удалить загруженные файлы, результаты и базы адресов Dissar?\n\n"
+        L"Настройки будут сохранены.",
+        APP_TITLE, MB_YESNO | MB_ICONQUESTION);
+    if (r != IDYES) return;
+
+    const std::wstring base = data_dir();
+    if (base.empty()) return;
+
+    auto delete_files_in = [](const std::wstring& dir) {
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return;
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0)
+                continue;
+            const std::wstring f = dir + L"\\" + fd.cFileName;
+            SetFileAttributesW(f.c_str(), FILE_ATTRIBUTE_NORMAL);
+            DeleteFileW(f.c_str());
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    };
+
+    delete_files_in(base + L"\\downloads");
+    delete_files_in(base + L"\\results");
+    RemoveDirectoryW((base + L"\\results").c_str());
+
+    const wchar_t* lists[] = {
+        L"domains.txt", L"nets.txt", L"custom_domains.txt", L"custom_nets.txt"
+    };
+    for (const wchar_t* name : lists)
+        DeleteFileW((base + L"\\" + name).c_str());
+    DeleteFileW(history_path().c_str());
+
+    g_history.clear();
+    g_hist_idx = 0;
+    save_history();
+    refresh_occupied();
+
+    MessageBoxW(hwnd, L"Файлы Dissar удалены.", APP_TITLE, MB_OK | MB_ICONINFORMATION);
+}
+
+// Открывает папку, куда Dissar сохраняет загрузки, историю и базы адресов.
+static void open_local_files(HWND hwnd) {
+    const std::wstring dir = data_dir();
+    if (dir.empty()) return;
+    CreateDirectoryW(dir.c_str(), nullptr);
+    ShellExecuteW(hwnd, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1146,7 +1780,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ScreenToClient(hwnd, &p);
         POINT lpt = to_logical(hwnd, MAKELPARAM(p.x, p.y));
 
-        if (!g_is_max && lpt.y < TITLE_ZONE_H && !in_lrect(lpt, TOGGLE_HIT) &&
+        if (!g_is_max && lpt.y < TITLE_ZONE_H && !in_lrect(lpt, MENU_BTN) &&
             !in_lrect(lpt, MIN_HIT) && !in_lrect(lpt, MAX_HIT) && !in_lrect(lpt, CLOSE_HIT))
             return HTCAPTION;
         return HTCLIENT;
@@ -1198,6 +1832,41 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_prompt_hover = prompt_hover;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
+
+        const bool menu_btn_hover = !g_history_open && in_lrect(lp2, MENU_BTN);
+        if (menu_btn_hover != g_menu_btn_hover) {
+            g_menu_btn_hover = menu_btn_hover;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+
+        int menu_hover = -1;
+        if (g_menu_open && !g_history_open && in_lrect(lp2, MENU_PANEL)) {
+            for (int i = 0; i < 4; ++i)
+                if (in_lrect(lp2, menu_item_rect(i))) { menu_hover = i; break; }
+        }
+        if (menu_hover != g_menu_hover) {
+            g_menu_hover = menu_hover;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+
+        int hist_hover = -1;
+        if (g_history_open && in_lrect(lp2, HIST_PANEL) && !g_history.empty()) {
+            const int top = HIST_PANEL.t + 30;
+            const int row_h = 30;
+            const int k = (lp2.y - top) / row_h;
+            if (k >= 0) {
+                const int visible = (HIST_PANEL.b - top - 8) / row_h;
+                const size_t n = g_history.size();
+                const size_t maxs = n > (size_t)visible ? n - (size_t)visible : 0;
+                const size_t start = std::min(g_hist_scroll, maxs);
+                const size_t idx = start + (size_t)k;
+                if (idx < n) hist_hover = (int)idx;
+            }
+        }
+        if (hist_hover != g_history_hover) {
+            g_history_hover = hist_hover;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         (void)cp;
         return 0;
     }
@@ -1216,9 +1885,35 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_copy_hover = false;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
+        if (g_menu_btn_hover) {
+            g_menu_btn_hover = false;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        if (g_menu_hover != -1) {
+            g_menu_hover = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        if (g_history_hover != -1) {
+            g_history_hover = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         return 0;
 
     case WM_MOUSEWHEEL: {
+        if (g_history_open) {
+            const int top = HIST_PANEL.t + 30;
+            const int visible = (HIST_PANEL.b - top - 8) / 30;
+            const size_t n = g_history.size();
+            const size_t maxs = n > (size_t)visible ? n - (size_t)visible : 0;
+            const int steps = GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA;
+            long long pos = (long long)g_hist_scroll - steps;
+            pos = std::clamp<long long>(pos, 0, (long long)maxs);
+            if ((size_t)pos != g_hist_scroll) {
+                g_hist_scroll = (size_t)pos;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
         POINT sp{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         ScreenToClient(hwnd, &sp);
         const POINT lp2 = to_logical(hwnd, MAKELPARAM(sp.x, sp.y));
@@ -1247,19 +1942,96 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         POINT p = to_logical(hwnd, lp);
-        if (in_lrect(p, TOGGLE_HIT)) {
-            if (!g_busy) {
-                set_title_toggle(hwnd, !g_toggle_on);
-                if (g_mode == Mode::Done && cur_entry())
-                    set_disasm_mode(g_toggle_on);
+
+        // Панель истории сканирования поверх всего.
+        if (g_history_open) {
+            if (in_lrect(p, HIST_PANEL)) {
+                const int top = HIST_PANEL.t + 30;
+                const int k = (p.y - top) / 30;
+                if (k >= 0 && !g_history.empty()) {
+                    const int visible = (HIST_PANEL.b - top - 8) / 30;
+                    const size_t n = g_history.size();
+                    const size_t maxs = n > (size_t)visible ? n - (size_t)visible : 0;
+                    const size_t start = std::min(g_hist_scroll, maxs);
+                    const size_t idx = start + (size_t)k;
+                    if (idx < n) {
+                        HistEntry& he = g_history[idx];
+                        // Подгружаем сохранённый результат по запросу (без повторного скана).
+                        if (!he.plain && !he.sha256.empty()) {
+                            auto plain = std::make_shared<Report>();
+                            if (load_result(he.sha256, false, *plain)) he.plain = plain;
+                        }
+                        if (!he.disasm && !he.sha256.empty()) {
+                            auto dis = std::make_shared<Report>();
+                            if (load_result(he.sha256, true, *dis)) he.disasm = dis;
+                        }
+                        g_history_open = false;
+                        g_history_hover = -1;
+                        const bool show_disasm = he.mode_disasm && he.disasm;
+                        if (he.plain || he.disasm) {
+                            g_hist_idx = idx;
+                            g_reason_scroll = 0;
+                            g_listing_focus = 0;
+                            g_view = show_disasm ? ResultView::Code : ResultView::Reasons;
+                            set_title_toggle(hwnd, show_disasm);
+                            g_mode = Mode::Done;
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                        } else {
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            MessageBoxW(hwnd, L"Результат сканирования не найден на диске.",
+                                        APP_TITLE, MB_OK | MB_ICONWARNING);
+                        }
+                        return 0;
+                    }
+                }
+                return 0;
             }
+            g_history_open = false;
+            g_history_hover = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
+
+        // Открытое меню: клик по пункту или мимо закрывает.
+        if (g_menu_open) {
+            if (in_lrect(p, MENU_PANEL)) {
+                int clicked = -1;
+                for (int i = 0; i < 4; ++i)
+                    if (in_lrect(p, menu_item_rect(i))) { clicked = i; break; }
+                g_menu_open = false;
+                g_menu_hover = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                if (clicked == 0) toggle_disasm(hwnd);
+                else if (clicked == 1) open_local_files(hwnd);
+                else if (clicked == 2) { g_history_open = true; g_hist_scroll = 0; g_history_hover = -1; InvalidateRect(hwnd, nullptr, FALSE); }
+                else if (clicked == 3) clear_dissar_files(hwnd);
+                return 0;
+            }
+            g_menu_open = false;
+            g_menu_hover = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
+        if (in_lrect(p, MENU_BTN)) {
+            g_menu_open = true;
+            g_menu_hover = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
         if (g_db_state == DbState::Failed && in_lrect(p, DB_ICON_HIT)) {
             start_db_update(trustdb::kManualConnectTimeoutMs);
             return 0;
         }
         if (g_mode == Mode::Done && cur_entry()) {
+            if ((g_view == ResultView::Code || g_view == ResultView::Listing)) {
+                const Report* r = cur_report();
+                if (r && !r->disasm.attempted && in_lrect(p, ENABLE_DISASM_BOX)) {
+                    if (!g_busy) enable_disasm(hwnd);
+                    return 0;
+                }
+            }
             if (g_view == ResultView::Reasons && in_lrect(p, DOWNLOAD_BTN)) {
                 const Report* r = cur_report();
                 const DownloadCandidate* u = downloadable_candidate(r);
@@ -1302,8 +2074,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (in_lrect(p, TAB_REASONS) || in_lrect(p, TAB_CODE) ||
-                in_lrect(p, TAB_LISTING)) {
-                ResultView nv = in_lrect(p, TAB_LISTING) ? ResultView::Listing
+                in_lrect(p, TAB_LISTING) || in_lrect(p, TAB_DIE)) {
+                ResultView nv = in_lrect(p, TAB_DIE) ? ResultView::Die
+                              : in_lrect(p, TAB_LISTING) ? ResultView::Listing
                               : in_lrect(p, TAB_CODE) ? ResultView::Code
                                                       : ResultView::Reasons;
                 if (nv != g_view) {
@@ -1381,10 +2154,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_TIMER:
-        if (wp == TOGGLE_TIMER) {
-            step_title_toggle(hwnd);
-            return 0;
-        }
         if (wp == 2) {
             g_spin_frame = (g_spin_frame + 1) % 8;
             if (g_busy || g_db_state == DbState::Updating) InvalidateRect(hwnd, nullptr, FALSE);
@@ -1427,6 +2196,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             cur->mode_disasm = done->disassemble;
             const Report* shown = entry_report(cur);
             cur->level = level_of(shown ? shown->score : 0);
+            cur->score = shown ? shown->score : 0;
+            cur->sha256 = rep->sha256;
         } else {
             HistEntry e;
             e.name = done->source_name.empty() ? g_file_name : done->source_name;
@@ -1435,10 +2206,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else e.plain = rep;
             e.mode_disasm = done->disassemble;
             e.level = level_of(rep->score);
+            e.score = rep->score;
+            e.sha256 = rep->sha256;
             g_history.push_back(std::move(e));
             if (g_history.size() > HISTORY_LIMIT)
                 g_history.erase(g_history.begin());
             g_hist_idx = g_history.size() - 1;
+        }
+        // Оба варианта сохраняются на диск: обычный и с дизассемблированием.
+        if (done->disassemble) {
+            save_result(*rep, true);
+            Report plain_copy = *rep;
+            plain_copy.disasm = DisasmResult{};
+            save_result(plain_copy, false);
+        } else {
+            save_result(*rep, false);
         }
         if (!done->source_path.empty()) {
             g_file_name = done->source_name;
@@ -1450,6 +2232,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_view = done->disassemble ? ResultView::Code : ResultView::Reasons;
         g_mode = Mode::Done;
         g_busy.store(false);
+        save_history();
+        refresh_occupied();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
@@ -1501,6 +2285,9 @@ static void load_embedded_font(int id) {
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     g_inst = hInst;
+    load_settings();
+    load_history();
+    refresh_occupied();
 
     Gdiplus::GdiplusStartupInput gdi_in;
     ULONG_PTR gdi_token = 0;

@@ -5,6 +5,8 @@
 #include <utility>
 #include <vector>
 
+#include "src/die_types.h"
+
 
 
 
@@ -106,6 +108,18 @@ struct Report {
     std::vector<std::pair<int, std::string>> findings;
     std::vector<std::string> info;
     std::string verdict;
+
+    // Detect It Easy: общий формат и найденные компиляторы/упаковщики/защиты.
+    std::string die_filetype;
+    std::vector<DieDetect> die;
+    std::string die_status;           // пусто, если DIE отработал
+
+    // Распаковка: status пуст, если распаковка не требовалась.
+    bool unpack_ok = false;
+    std::string unpack_status;
+    std::string unpack_tool;
+    std::string unpack_sha256;
+    size_t unpack_size = 0;
 
     std::vector<DownloadCandidate> downloads;
 

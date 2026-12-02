@@ -10,6 +10,9 @@
 #include "verdict.h"
 #include "embedded.h"
 #include "entropy.h"
+#include "src/filetype.h"
+#include "src/die_scan.h"
+#include "src/unpack.h"
 #include "disasm.h"
 #include "trustdb.h"
 
@@ -1271,14 +1274,16 @@ Report analyze_file(const std::wstring& path, const ProgressFn& progress, bool d
         if (pct != last_pct) { last_pct = pct; report(pct, L"Чтение файла"); }
     }
 
-    
-    
-    
+    // Хеш считается до распаковки: в отчёте остаются данные исходного файла.
+    report(18, L"Вычисление SHA-256");
+    const std::string original_hash = sha256_hex(data, ProgressFn());
+    const size_t original_size = data.size();
+
     if (same_path(path, module_path())) {
         Report rep;
         rep.path = to_utf8(path);
-        rep.size = data.size();
-        rep.sha256 = sha256_hex(data, ProgressFn());
+        rep.size = original_size;
+        rep.sha256 = original_hash;
         rep.signature = "это сам Dissar";
         rep.score = 0;
         
@@ -1301,23 +1306,90 @@ Report analyze_file(const std::wstring& path, const ProgressFn& progress, bool d
         return rep;
     }
 
-    report(19, L"Загрузка базы доверенных адресов");
+    // Detect It Easy до анализа: результат нужен, чтобы решить, распаковывать ли файл.
+    std::vector<DieDetect> die_detects;
+    std::string die_filetype, die_status, die_pack_names;
+    bool die_packing = false;
+    bool die_encrypted = false;
+    bool unpack_ok = false;
+    std::string unpack_status, unpack_tool, unpack_sha256;
+    size_t unpack_size = 0;
+    {
+        report(20, L"Detect It Easy");
+        const std::wstring mp = module_path();
+        const size_t slash = mp.find_last_of(L"\\/");
+        const std::wstring dir = (slash == std::wstring::npos ? std::wstring() : mp.substr(0, slash + 1));
+        die_status = die_scan_file(dir, path, die_detects, die_filetype);
+
+        // Упаковщики и протекторы важнее компилятора, поэтому идут первыми.
+        std::stable_sort(die_detects.begin(), die_detects.end(),
+            [](const DieDetect& a, const DieDetect& b) {
+                return die_type_is_protection(a.type) && !die_type_is_protection(b.type);
+            });
+
+        for (const DieDetect& x : die_detects) {
+            if (!die_type_is_packing(x.type)) continue;
+            die_packing = true;
+            if (die_detect_is_encrypted(x)) die_encrypted = true;
+            std::string name = x.name;
+            if (!x.version.empty()) name += " " + x.version;
+            if (!die_pack_names.empty()) die_pack_names += ", ";
+            die_pack_names += name;
+        }
+
+        if (die_packing) {
+            if (die_encrypted) {
+                // Неподдерживаемое шифрование: не делаем вид, что расшифровали.
+                unpack_status = "не удалось распаковать: файл зашифрован, автоматическая расшифровка не поддерживается";
+            } else {
+                report(23, L"Распаковка UPX");
+                std::vector<uint8_t> unpacked;
+                std::string why;
+                if (unpack_with_upx(dir, path, unpacked, why)) {
+                    unpack_ok = true;
+                    unpack_tool = "UPX";
+                    unpack_size = unpacked.size();
+                    unpack_sha256 = sha256_hex(unpacked, ProgressFn());
+                    data = std::move(unpacked);
+                    unpack_status = "UPX: распаковано; анализ по распакованному файлу; файл не зашифрован, расшифровка не требовалась";
+                } else {
+                    unpack_status = "не удалось распаковать";
+                    if (!die_pack_names.empty()) unpack_status += " (" + die_pack_names + ")";
+                    if (!why.empty()) unpack_status += ": " + why;
+                }
+            }
+        }
+    }
+
+    report(26, L"Загрузка базы доверенных адресов");
     trustdb::ensure_loaded();
 
     
     
     const bool pe = has_pe_header(data);
 
-    report(22, L"Проверка цифровой подписи");
+    report(28, L"Проверка цифровой подписи");
     std::string signer;
     Sig sig = pe ? check_signature(path, signer) : Sig::Unsigned;
 
-    report(32, L"Разбор PE-структуры");
+    report(30, L"Разбор PE-структуры");
     Result R;
     Features F;
     analyze_pe(data, R, F, sig, progress);
     analyze_network_and_strings(data, R, F, progress);
     score_chains(R, F, sig == Sig::Valid);
+
+    // Упаковка учитывается баллами только если распаковать не удалось;
+    // после успешной распаковки анализируется уже реальный код.
+    if (die_packing && !unpack_ok && !die_pack_names.empty() && sig != Sig::Valid) {
+        const int cap = 5;
+        const int room = cap - std::min(F.structural_points, cap);
+        if (room > 0) {
+            R.add(room, "DIE: " + die_pack_names +
+                        " (структурный признак упаковки/защиты)");
+            F.structural_points += room;
+        }
+    }
 
     
     
@@ -1335,25 +1407,9 @@ Report analyze_file(const std::wstring& path, const ProgressFn& progress, bool d
         score_disasm(R, dres, F.inject, sig == Sig::Valid);
     }
 
-    
-    
-    ProgressFn sha_progress;
-    if (progress) {
-        if (disassemble) {
-            sha_progress = [progress](int pct, const std::wstring& stage) {
-                const int p = std::clamp(pct, 90, 99);
-                progress(96 + (p - 90) * 3 / 9, stage);
-            };
-        } else {
-            sha_progress = progress;
-        }
-    }
-    std::string hash = sha256_hex(data, sha_progress);
-
-    
-    if (hash != "?" && !hash.empty()) {
+    if (original_hash != "?" && !original_hash.empty()) {
         std::string self = self_sha256();
-        if (!self.empty() && hash == self) {
+        if (!self.empty() && original_hash == self) {
             R.score = 0;
             R.findings.clear();
             clear_disasm_scores(dres);
@@ -1367,8 +1423,8 @@ Report analyze_file(const std::wstring& path, const ProgressFn& progress, bool d
 
     Report rep;
     rep.path = to_utf8(path);
-    rep.size = data.size();
-    rep.sha256 = hash;
+    rep.size = original_size;
+    rep.sha256 = original_hash;
     rep.signature = !pe ? "не PE"
                   : sig == Sig::Valid ? "валидна"
                   : sig == Sig::Unsigned ? "нет"
@@ -1377,6 +1433,15 @@ Report analyze_file(const std::wstring& path, const ProgressFn& progress, bool d
     rep.score = R.score;
     rep.findings = R.findings;
     rep.info = R.info;
+    rep.die_filetype = die_filetype;
+    rep.die = std::move(die_detects);
+    rep.die_status = die_status;
+    rep.unpack_ok = unpack_ok;
+    rep.unpack_status = unpack_status;
+    rep.unpack_tool = unpack_tool;
+    rep.unpack_sha256 = unpack_sha256;
+    rep.unpack_size = unpack_size;
+    rep.info.insert(rep.info.begin(), "Тип файла: " + detect_file_type(data.data(), data.size()));
     for (const auto& u : F.urls) {
         if (u.payload && !u.url.empty())
             rep.downloads.push_back({u.url, u.host, u.payload, u.update_like});
@@ -1410,6 +1475,31 @@ std::string format_report(const Report& r) {
     o << "----------------------------------------------------------\n";
 
     for (auto& s : r.info) o << "  [ i] " << s << "\n";
+
+    o << "\nDetect It Easy";
+    if (!r.die_filetype.empty()) o << " (" << r.die_filetype << ")";
+    o << ":\n";
+    if (!r.die_status.empty()) {
+        o << "  [!] " << r.die_status << "\n";
+    } else if (r.die.empty()) {
+        o << "  Ничего не распознано.\n";
+    } else {
+        for (const DieDetect& d : r.die) {
+            o << "  [" << die_type_label(d.type) << "] " << d.name;
+            if (!d.version.empty()) o << " " << d.version;
+            if (!d.info.empty()) o << " (" << d.info << ")";
+            o << "\n";
+        }
+    }
+
+    if (!r.unpack_status.empty()) {
+        o << "\nРаспаковка: " << r.unpack_status << "\n";
+        if (r.unpack_ok) {
+            o << "  Размер распакованного файла: " << r.unpack_size << " байт\n";
+            if (!r.unpack_sha256.empty())
+                o << "  SHA-256 распакованного файла: " << r.unpack_sha256 << "\n";
+        }
+    }
 
     if (!r.downloads.empty()) {
         o << "\nВозможные загрузки (не скачивались автоматически):\n";

@@ -6,6 +6,8 @@ installer/output/
 CMakeCache.txt
 CMakeFiles/
 *.exe
+!tools/die/diec.exe
+!tools/upx/upx.exe
 *.pdb
 *.obj
 *.ilk
@@ -13,6 +15,7 @@ CMakeFiles/
 *.lib
 *.old
 *.new
+build.txt
 domains.txt
 nets.txt
 custom_domains.txt

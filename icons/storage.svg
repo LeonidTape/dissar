@@ -1,0 +1,30 @@
+<svg width="50" height="50" viewBox="0 0 50 50" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g clip-path="url(#clip0_27_4)">
+<rect width="50" height="50" fill="white"/>
+<path d="M9.375 43.75H40.625V50H9.375V43.75Z" fill="#4E4B6A"/>
+<path d="M9.375 31.25H40.625V37.5H9.375V31.25Z" fill="#7A7790"/>
+<path d="M9.375 18.75H40.625V25H9.375V18.75Z" fill="#ABA8BE"/>
+<path d="M9.375 0H40.625V3.125H9.375V0Z" fill="#ABA8BE"/>
+<path d="M40.625 40.625H46.875V46.875H40.625V40.625Z" fill="#4E4B6A"/>
+<path d="M40.625 28.125H46.875V34.375H40.625V28.125Z" fill="#7A7790"/>
+<path d="M40.625 15.625H46.875V21.875H40.625V15.625Z" fill="#ABA8BE"/>
+<path d="M3.125 40.625H9.375V46.875H3.125V40.625Z" fill="#4E4B6A"/>
+<path d="M3.125 28.125H9.375V34.375H3.125V28.125Z" fill="#7A7790"/>
+<path d="M3.125 15.625H9.375V21.875H3.125V15.625Z" fill="#ABA8BE"/>
+<path d="M0 37.5H3.125V40.625H0V37.5Z" fill="#4E4B6A"/>
+<path d="M0 25H3.125V28.125H0V25Z" fill="#7A7790"/>
+<path d="M0 12.5H3.125V15.625H0V12.5Z" fill="#ABA8BE"/>
+<path d="M46.875 37.5H50V40.625H46.875V37.5Z" fill="#4E4B6A"/>
+<path d="M46.875 25H50V28.125H46.875V25Z" fill="#7A7790"/>
+<path d="M46.875 12.5H50V15.625H46.875V12.5Z" fill="#ABA8BE"/>
+<path d="M46.875 6.25H50V9.375H46.875V6.25Z" fill="#ABA8BE"/>
+<path d="M43.75 3.125H46.875V6.25H43.75V3.125Z" fill="#ABA8BE"/>
+<path d="M0 6.25H3.125V9.375H0V6.25Z" fill="#ABA8BE"/>
+<path d="M3.125 3.125H6.25V6.25H3.125V3.125Z" fill="#ABA8BE"/>
+</g>
+<defs>
+<clipPath id="clip0_27_4">
+<rect width="50" height="50" fill="white"/>
+</clipPath>
+</defs>
+</svg>

@@ -506,15 +506,12 @@ void draw_pixel_bar(HDC dc, const RECT& outer, int pct) {
     RECT inner{outer.left + line, outer.top + line, outer.right - line, outer.bottom - line};
     FillRect(dc, &inner, track);
 
-    const int block = std::max(2, S(6));
-    const int gap = std::max(1, S(2));
-    const int step = block + gap;
-    const int slots = (inner.right - inner.left - gap) / step;
-    const int filled = slots * pct / 100;
-    for (int i = 0; i < filled; ++i) {
-        const int x = inner.left + gap + i * step;
-        RECT b{x, inner.top + gap, x + block, inner.bottom - gap};
-        FillRect(dc, &b, fill);
+    // Сплошная заливка без блоков и сглаживания: ширина по целым пикселям.
+    const int width = inner.right - inner.left;
+    const int filled = std::clamp(width * pct / 100, 0, width);
+    if (filled > 0) {
+        RECT f{inner.left, inner.top, inner.left + filled, inner.bottom};
+        FillRect(dc, &f, fill);
     }
 
     DeleteObject(border);
